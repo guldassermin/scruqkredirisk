@@ -1,0 +1,91 @@
+diff --git a/node_modules/expo-print/ios/ExpoWKViewPrintPDFRenderer.swift b/node_modules/expo-print/ios/ExpoWKViewPrintPDFRenderer.swift
+index 6eb5ba5..89507ff 100644
+--- a/node_modules/expo-print/ios/ExpoWKViewPrintPDFRenderer.swift
++++ b/node_modules/expo-print/ios/ExpoWKViewPrintPDFRenderer.swift
+@@ -1,6 +1,22 @@
+ import Foundation
+ import WebKit
++import PDFKit
+ 
++// SCRUQ: bu dosya expo-print'in orijinal UIPrintPageRenderer/
++// UIViewPrintFormatter tabanlı (KVC ile paperRect/printableRect'i zorlayan,
++// belgelenmemiş) yaklaşımı yerine, Apple'ın modern WKWebView.createPDF
++// API'sini kullanacak şekilde YENİDEN YAZILDI. Sebep: eski yaklaşım, sayfa
++// başına ~%80'lik açıklanamayan, sabit bir küçültme uyguluyordu (içerik
++// sayfanın sol-üst köşesine küçülmüş halde yaslanıyor, sağda/altta büyük
++// boşluk kalıyordu) — bu, contentInsets sıfırlama ve viewport ölçek
++// düzeltmeleriyle bile giderilemedi; kök neden UIViewPrintFormatter'ın
++// KVC ile zorlanan paperRect'i kendi iç sayfalama/ölçekleme hesabına tam
++// yansıtmaması gibi görünüyor. createPDF, WebKit'in kendi ekran render
++// hattından DOĞRUDAN piksel-piksel doğru bir PDF üretir — ara bir
++// "print formatter" katmanı olmadığından bu tür ölçek tutarsızlıkları
++// yapısal olarak imkânsız hale gelir. Çok sayfalı çıktı için içerik
++// PAGE_H yüksekliğinde dilimlere bölünüp her dilim ayrı bir tek-sayfalık
++// PDF olarak üretilir, PDFKit ile tek belgede birleştirilir.
+ public class ExpoWKViewPrintPDFRenderer {
+   private let pageSize: CGSize
+   private let printableRect: CGRect
+@@ -11,29 +27,42 @@ public class ExpoWKViewPrintPDFRenderer {
+   }
+ 
+   public func PDFFromWebView(webView: WKWebView, completionHandler: @escaping (_: Data, _: Int, _: Error?) -> Void) {
+-    webView.evaluateJavaScript("document.body.scrollHeight", completionHandler: { _, error in
+-      let renderer = UIPrintPageRenderer()
+-      renderer.addPrintFormatter(webView.viewPrintFormatter(), startingAtPageAt: 0)
+-
+-      // Setting paperRect has no effect on actual page size, but HTML will not render
+-      // without both paperRect and printableRect.
+-      let paperRect = CGRect(x: 0, y: 0, width: self.pageSize.width, height: self.pageSize.height)
+-      renderer.setValue(paperRect, forKey: "paperRect")
+-
+-      renderer.setValue(self.printableRect, forKey: "printableRect")
+-
+-      let data = NSMutableData()
+-      UIGraphicsBeginPDFContextToData(data, CGRect.zero, nil)
+-      renderer.prepare(forDrawingPages: NSRange(location: 0, length: renderer.numberOfPages))
+-      if renderer.numberOfPages > 0 {
+-        for i in 0...renderer.numberOfPages - 1 {
+-          UIGraphicsBeginPDFPageWithInfo(paperRect, nil)
+-          renderer.drawPage(at: i, in: UIGraphicsGetPDFContextBounds())
++    webView.evaluateJavaScript("document.body.scrollHeight") { heightResult, _ in
++      let totalHeight = (heightResult as? NSNumber)?.doubleValue ?? Double(self.pageSize.height)
++      let pageHeight = Double(self.pageSize.height)
++      let pageCount = max(1, Int(ceil(totalHeight / pageHeight - 0.02))) // ufak taşma yeni boş sayfa açmasın
++
++      let mergedDocument = PDFDocument()
++
++      func renderPage(_ index: Int) {
++        guard index < pageCount else {
++          let outData = mergedDocument.dataRepresentation() ?? Data()
++          completionHandler(outData, mergedDocument.pageCount, nil)
++          return
++        }
++
++        let config = WKPDFConfiguration()
++        config.rect = CGRect(
++          x: 0,
++          y: Double(index) * pageHeight,
++          width: Double(self.pageSize.width),
++          height: pageHeight
++        )
++
++        webView.createPDF(configuration: config) { result in
++          switch result {
++          case .success(let data):
++            if let singlePage = PDFDocument(data: data), let pdfPage = singlePage.page(at: 0) {
++              mergedDocument.insert(pdfPage, at: mergedDocument.pageCount)
++            }
++          case .failure:
++            break // bu dilim boş kalır; süreç yine de tamamlanır
++          }
++          renderPage(index + 1)
+         }
+       }
+-      UIGraphicsEndPDFContext()
+ 
+-      completionHandler(data as Data, renderer.numberOfPages, error)
+-    })
++      renderPage(0)
++    }
+   }
+ }
